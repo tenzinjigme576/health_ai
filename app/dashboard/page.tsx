@@ -124,16 +124,21 @@ export default function DashboardPage() {
 
       let wellnessScore = 0
       if (metrics && metrics.length > 0) {
-        const avgSleep     = avg(metrics.map(m => m.sleep_hours))
-        const avgExercise  = avg(metrics.map(m => m.exercise_minutes), 60)
-        const avgWater     = avg(metrics.map(m => m.water_intake_cups))
-        const sleepScore   = avgSleep    != null ? avgSleep / 8         : null
-        const exerciseScore= avgExercise != null ? avgExercise          : null
-        const waterScore   = avgWater    != null ? avgWater / 8         : null
-        const stressVals   = metrics.map(m => m.stress_level).filter((v): v is number => v != null)
-        const stressScore  = stressVals.length ? (10 - stressVals.reduce((s, v) => s + v, 0) / stressVals.length) / 10 : null
-        const scores       = [sleepScore, exerciseScore, waterScore, stressScore].filter((v): v is number => v != null)
-        wellnessScore      = scores.length ? Math.round((scores.reduce((s, v) => s + v, 0) / scores.length) * 100) : 0
+        // Targets: sleep 8 hrs, exercise 30 min/day, water 8 cups, stress 1–10 (lower = better)
+        // Each score is capped at 1.0 so over-performing one metric can't inflate the total
+        const avgSleep    = avg(metrics.map(m => m.sleep_hours))
+        const avgExercise = avg(metrics.map(m => m.exercise_minutes))
+        const avgWater    = avg(metrics.map(m => m.water_intake_cups))
+        const stressVals  = metrics.map(m => m.stress_level).filter((v): v is number => v != null)
+
+        const sleepScore    = avgSleep    != null ? Math.min(1, avgSleep / 8)     : null  // 8 hrs = 100%
+        const exerciseScore = avgExercise != null ? Math.min(1, avgExercise / 30) : null  // 30 min/day = 100%
+        const waterScore    = avgWater    != null ? Math.min(1, avgWater / 8)     : null  // 8 cups = 100%
+        const stressScore   = stressVals.length   ? (10 - stressVals.reduce((s, v) => s + v, 0) / stressVals.length) / 10 : null
+
+        // Always divide by 4 — unlogged metrics contribute 0, not a free pass
+        const scores  = [sleepScore ?? 0, exerciseScore ?? 0, waterScore ?? 0, stressScore ?? 0]
+        wellnessScore = Math.round((scores.reduce((s, v) => s + v, 0) / 4) * 100)
       }
 
       const { data: goalsData } = await supabase
