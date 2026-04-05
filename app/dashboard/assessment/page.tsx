@@ -124,26 +124,21 @@ export default function AssessmentPage() {
         }),
       })
 
+      const assessmentId = data[0].id
+
       if (!response.ok) {
         const result = await response.json().catch(() => ({}))
         if (response.status === 503 || result.code === "SERVICE_UNAVAILABLE") {
           setAiUnavailable(true)
-          setTimeout(() => { window.location.href = "/dashboard/assessments" }, 3000)
+          setTimeout(() => { window.location.href = `/dashboard/assessments/${assessmentId}` }, 3000)
           return
         }
         setError(result.error || "Failed to analyze assessment. Please try again.")
         return
       }
 
-      // Reset form and show success
-      setSelectedSymptoms([])
-      setDuration("")
-      setSeverity("")
-      setAdditionalNotes("")
-      setCurrentStep("Symptoms")
-
-      // Redirect to assessment history
-      window.location.href = "/dashboard/assessments"
+      // Redirect to the report page for this assessment
+      window.location.href = `/dashboard/assessments/${assessmentId}`
     } catch (err) {
       setError("An error occurred. Please try again.")
     } finally {

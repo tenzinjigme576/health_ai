@@ -1,10 +1,10 @@
-import { GoogleGenAI } from "@google/genai"
+import OpenAI from "openai"
 import { getSupabaseAdmin } from "@/lib/supabase"
 import { buildTipPrompt } from "@/lib/prompts"
 import { MOCK_MORNING_TIP, MOCK_EVENING_TIP } from "@/lib/mock-data"
 import { format, subDays } from "date-fns"
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
 
 function avgOf(arr: any[], key: string): number | null {
   const vals = arr.map((m) => m[key]).filter((v) => v != null) as number[]
@@ -24,17 +24,43 @@ async function generateTip(
 ): Promise<string> {
   const thirtyDaysAgo = format(subDays(new Date(), 30), "yyyy-MM-dd")
 
-  const [profileRes, lifestyleRes, metricsRes, lastAssessmentRes] = await Promise.all([
+  const [profileRes, lifestyleRes, metricsRes, lastAssessmentRes, recordsRes] = await Promise.all([
     db.from("users").select("date_of_birth, gender").eq("id", userId).maybeSingle(),
     db.from("lifestyle_factors").select("smoking, alcohol, activities").eq("user_id", userId).maybeSingle(),
     db.from("wellness_metrics").select("sleep_hours, exercise_minutes, water_intake_cups, stress_level").eq("user_id", userId).gte("metric_date", thirtyDaysAgo),
     db.from("health_assessments").select("symptoms").eq("user_id", userId).eq("status", "completed").order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    db.from("health_records").select("category, data, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(20),
   ])
 
-  const profile   = profileRes.data
-  const lifestyle = lifestyleRes.data
-  const metrics   = metricsRes.data || []
+  const profile      = profileRes.data
+  const lifestyle    = lifestyleRes.data
+  const metrics      = metricsRes.data || []
   const lastSymptoms = (lastAssessmentRes.data?.symptoms as string[] | null) ?? []
+  const records      = recordsRes.data || []
+
+  // Build health records context
+  const medications = records.filter((r) => r.category === "medication").map((r) => ({
+    name:      r.data.medicationName ?? "",
+    dosage:    r.data.dosage,
+    frequency: r.data.frequency,
+    reason:    r.data.reason,
+  })).filter((m) => m.name)
+  const vitals = records.filter((r) => r.category === "vital").slice(0, 2).map((r) => ({
+    date:          format(new Date(r.created_at), "MMM d, yyyy"),
+    bloodPressure: r.data.bloodPressure,
+    heartRate:     r.data.heartRate,
+    weight:        r.data.weight,
+    temperature:   r.data.temperature,
+  }))
+  const labResults = records.filter((r) => r.category === "lab").slice(0, 2).map((r) => ({
+    date:     format(new Date(r.created_at), "MMM d, yyyy"),
+    testName: r.data.testName ?? "",
+    value:    String(r.data.testValue ?? ""),
+    unit:     r.data.testUnit,
+  })).filter((l) => l.testName)
+  const healthRecords = (medications.length || vitals.length || labResults.length)
+    ? { medications: medications.length ? medications : undefined, vitals: vitals.length ? vitals : undefined, labResults: labResults.length ? labResults : undefined }
+    : undefined
 
   const prompt = buildTipPrompt({
     slot,
@@ -42,7 +68,8 @@ async function generateTip(
       age:    profile?.date_of_birth ? ageLabel(profile.date_of_birth) : undefined,
       gender: profile?.gender && profile.gender !== "prefer_not_to_say" ? profile.gender : undefined,
     },
-    lifestyle: lifestyle ?? undefined,
+    lifestyle:    lifestyle ?? undefined,
+    healthRecords: healthRecords,
     wellnessAverages: metrics.length ? {
       sleep_hours:       avgOf(metrics, "sleep_hours"),
       exercise_minutes:  avgOf(metrics, "exercise_minutes"),
@@ -52,13 +79,18 @@ async function generateTip(
     recentSymptoms: lastSymptoms.length ? lastSymptoms : undefined,
   })
 
-  const response = await ai.models.generateContent({
-    model: "gemini-1.5-flash",
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    config: { responseMimeType: "application/json" },
+  console.log(`[AI Input - Tip (${slot})]\n`, prompt)
+
+  const response = await openai.chat.completions.create({
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: prompt }],
+    response_format: { type: "json_object" },
   })
 
-  const parsed = JSON.parse(response.text ?? "{}")
+  const content = response.choices[0].message.content ?? "{}"
+  console.log(`[AI Output - Tip (${slot})]\n`, content)
+
+  const parsed = JSON.parse(content)
   return typeof parsed.tip === "string" ? parsed.tip : (slot === "morning" ? MOCK_MORNING_TIP : MOCK_EVENING_TIP)
 }
 
@@ -91,14 +123,10 @@ export async function GET(request: Request) {
 
       let tipText: string
 
-      if (process.env.GEMINI_API_KEY) {
-        try {
-          tipText = await generateTip(slot, userId, db)
-        } catch (err) {
-          console.warn(`Tip generation failed for ${slot}, using mock:`, err instanceof Error ? err.message : err)
-          tipText = slot === "morning" ? MOCK_MORNING_TIP : MOCK_EVENING_TIP
-        }
-      } else {
+      try {
+        tipText = await generateTip(slot, userId, db)
+      } catch (err) {
+        console.warn(`[AI Error - Tip (${slot})] Falling back to mock:`, err instanceof Error ? err.message : err)
         tipText = slot === "morning" ? MOCK_MORNING_TIP : MOCK_EVENING_TIP
       }
 

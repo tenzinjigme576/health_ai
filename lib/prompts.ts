@@ -1,7 +1,7 @@
 /**
  * lib/prompts.ts
  *
- * Centralised AI prompt builders for all Gemini calls.
+ * Centralised AI prompt builders for all OpenAI calls.
  * Each builder takes a typed context object and returns a complete prompt string.
  * Keeping prompts here makes them easy to review, tune, and version-control
  * without touching route logic.
@@ -41,6 +41,66 @@ export interface PastAssessment {
   conditions: string   // top 2 AI-identified conditions, comma-separated
 }
 
+export interface HealthRecordsContext {
+  medications?: Array<{
+    name:      string
+    dosage?:   string
+    frequency?: string
+    reason?:   string
+  }>
+  vitals?: Array<{
+    date:          string
+    bloodPressure?: string
+    heartRate?:    string
+    weight?:       string
+    temperature?:  string
+  }>
+  labResults?: Array<{
+    date:     string
+    testName: string
+    value:    string
+    unit?:    string
+  }>
+}
+
+/** Shared helper: renders the HEALTH RECORDS section used by all three prompts */
+function buildHealthRecordsSection(hr: HealthRecordsContext, safetyNote: string): string | null {
+  const parts: string[] = []
+
+  if (hr.medications?.length) {
+    const lines = hr.medications.map((m) => {
+      let s = `• ${m.name}`
+      if (m.dosage)    s += ` ${m.dosage}`
+      if (m.frequency) s += ` — ${m.frequency}`
+      if (m.reason)    s += ` (${m.reason})`
+      return s
+    })
+    parts.push(`Medications:\n${lines.join("\n")}`)
+  }
+
+  if (hr.vitals?.length) {
+    const lines = hr.vitals.map((v) => {
+      const cols: string[] = []
+      if (v.bloodPressure) cols.push(`BP: ${v.bloodPressure}`)
+      if (v.heartRate)     cols.push(`HR: ${v.heartRate} bpm`)
+      if (v.weight)        cols.push(`Weight: ${v.weight} lbs`)
+      if (v.temperature)   cols.push(`Temp: ${v.temperature}°F`)
+      return `• ${v.date}${cols.length ? " | " + cols.join(" | ") : ""}`
+    })
+    parts.push(`Recent Vitals (newest first):\n${lines.join("\n")}`)
+  }
+
+  if (hr.labResults?.length) {
+    const lines = hr.labResults.map((l) =>
+      `• ${l.date} | ${l.testName}: ${l.value}${l.unit ? " " + l.unit : ""}`
+    )
+    parts.push(`Recent Lab Results:\n${lines.join("\n")}`)
+  }
+
+  if (!parts.length) return null
+  return `HEALTH RECORDS\n==============\n${parts.join("\n\n")}\n\n${safetyNote}`
+}
+
 // ─── Assessment prompt ───────────────────────────────────────────────────────
 
 export interface AssessmentPromptContext {
@@ -50,6 +110,7 @@ export interface AssessmentPromptContext {
   notes:             string | null
   profile?:          PatientProfile
   lifestyle?:        LifestyleContext
+  healthRecords?:    HealthRecordsContext
   wellnessAverages?: WellnessAverages
   goals?:            GoalWithProgress[]
   recentHistory?:    PastAssessment[]
@@ -60,7 +121,40 @@ export function buildAssessmentPrompt(ctx: AssessmentPromptContext): string {
 
   // ── Role & instructions ──────────────────────────────────────────────────
   sections.push(`You are a clinical health information assistant with access to the patient's complete wellness profile.
-Your task is to analyse the current symptoms in the context of their lifestyle, recent wellness trends, goal progress, and medical history to provide an informed, personalised health assessment.
+Your task is to analyse the current symptoms AND all available health evidence — labs, medications, vitals, history — to produce a properly weighted, risk-ordered assessment.
+
+EVIDENCE WEIGHTING — assign weights to each potential condition before ranking:
+
+  Weight 3 (lab confirmation):
+    A lab value that clinically confirms a condition.
+    Examples: LDL ≥ 160 mg/dL → cardiovascular / hyperlipidaemia; fasting glucose ≥ 126 mg/dL → diabetes; HbA1c ≥ 6.5% → diabetes; systolic BP ≥ 140 → hypertension.
+
+  Weight 3 (medication signal):
+    An active medication that implies an underlying condition.
+    Examples: statin → hyperlipidaemia / cardiovascular; antihypertensive → hypertension; metformin / insulin → diabetes; inhaler → asthma / COPD.
+
+  Weight 2 (history recurrence):
+    The same condition (or a directly related one) was flagged in a previous completed assessment.
+
+  Weight 2 (direct symptom match):
+    Current symptoms are a recognised clinical presentation of this condition.
+
+  Weight 1 (risk factor):
+    Lifestyle, demographic, or wellness signals that increase susceptibility (smoking, obesity, high stress, poor sleep, high-risk hobbies).
+
+  Weight 0:
+    Symptom loosely fits but there is no corroborating evidence.
+
+ORDERING RULE:
+  Sort potentialConditions strictly by total evidence weight, highest first.
+  A condition confirmed by labs + history + symptoms MUST rank above one explained by symptoms alone,
+  regardless of how prominent those symptoms appear.
+
+LIKELIHOOD MAPPING:
+  Total weight ≥ 6  →  "High"
+  Total weight 3–5  →  "Moderate"
+  Total weight ≤ 2  →  "Low"
+
 Always be medically cautious and recommend professional consultation.`)
 
   // ── Current symptoms ─────────────────────────────────────────────────────
@@ -86,6 +180,15 @@ Patient notes : ${ctx.notes || "None"}`)
     if (ctx.lifestyle.alcohol  && ctx.lifestyle.alcohol  !== "never") lines.push(`Alcohol consumption  : ${ctx.lifestyle.alcohol}`)
     if (ctx.lifestyle.activities?.length)                              lines.push(`Activities / hobbies : ${ctx.lifestyle.activities.join(", ")}`)
     if (lines.length) sections.push(`LIFESTYLE FACTORS\n=================\n${lines.join("\n")}`)
+  }
+
+  // ── Health records ───────────────────────────────────────────────────────
+  if (ctx.healthRecords) {
+    const section = buildHealthRecordsSection(
+      ctx.healthRecords,
+      "CRITICAL: Cross-reference all medications with the reported symptoms and any recommendations — never suggest anything that could interact with existing prescriptions or be unsafe given the patient's vitals or lab values."
+    )
+    if (section) sections.push(section)
   }
 
   // ── Wellness averages (30-day) ───────────────────────────────────────────
@@ -141,9 +244,10 @@ Respond ONLY with valid JSON matching this exact shape — no markdown, no extra
 }
 
 Guidelines:
-- potentialConditions: list 2-4 plausible conditions in descending likelihood order
-- recommendations: 3-6 specific, actionable steps tailored to this patient's profile
-- whenToSeeDoctor: concrete warning signs specific to the identified conditions
+- potentialConditions: list 2-4 conditions ordered by total evidence weight (highest first) — NOT by symptom prominence. Lab-confirmed or medication-implied conditions come before symptom-only matches.
+- likelihood: use the weight mapping defined above — a lab-confirmed condition must be "High" even if current symptoms are mild
+- recommendations: 3-6 specific, actionable steps tailored to this patient's health records, medications, and lifestyle — never contradict a known condition or medication
+- whenToSeeDoctor: concrete warning signs specific to the top-ranked condition(s)
 - disclaimer: remind the patient this is informational only and not a medical diagnosis`)
 
   return sections.join("\n\n")
@@ -155,6 +259,7 @@ export interface GoalsPromptContext {
   averages:          WellnessAverages
   profile?:          PatientProfile
   lifestyle?:        LifestyleContext
+  healthRecords?:    HealthRecordsContext
   currentGoals?:     GoalWithProgress[]
   recentHistory?:    PastAssessment[]
 }
@@ -193,6 +298,15 @@ Stress level  : ${fmt(w.stress_level, "/ 10")}`)
     if (ctx.lifestyle.alcohol  && ctx.lifestyle.alcohol  !== "never") lines.push(`Alcohol consumption  : ${ctx.lifestyle.alcohol}`)
     if (ctx.lifestyle.activities?.length)                              lines.push(`Activities / hobbies : ${ctx.lifestyle.activities.join(", ")}`)
     if (lines.length) sections.push(`LIFESTYLE FACTORS\n=================\n${lines.join("\n")}\n\nNote: smoking, heavy alcohol use, and high-risk activities may require more conservative or targeted wellness targets.`)
+  }
+
+  // ── Health records ───────────────────────────────────────────────────────
+  if (ctx.healthRecords) {
+    const section = buildHealthRecordsSection(
+      ctx.healthRecords,
+      "IMPORTANT: Wellness targets must be safe given the patient's medications and vitals. For example, do NOT set aggressive exercise goals if BP is elevated or if medications suggest a cardiovascular or metabolic condition. Tailor every target around the patient's actual health picture."
+    )
+    if (section) sections.push(section)
   }
 
   // ── Existing goals & progress ────────────────────────────────────────────
@@ -245,6 +359,7 @@ export interface TipPromptContext {
   slot:              "morning" | "evening"
   profile?:          PatientProfile
   lifestyle?:        LifestyleContext
+  healthRecords?:    HealthRecordsContext
   wellnessAverages?: WellnessAverages
   recentSymptoms?:   string[]
 }
@@ -276,6 +391,15 @@ Keep it to 2–3 sentences: one observation about their data, one concrete actio
     if (ctx.lifestyle.alcohol  && ctx.lifestyle.alcohol  !== "never") lines.push(`Alcohol consumption  : ${ctx.lifestyle.alcohol}`)
     if (ctx.lifestyle.activities?.length)                              lines.push(`Activities / hobbies : ${ctx.lifestyle.activities.join(", ")}`)
     if (lines.length) sections.push(`LIFESTYLE FACTORS\n=================\n${lines.join("\n")}`)
+  }
+
+  // ── Health records ───────────────────────────────────────────────────────
+  if (ctx.healthRecords) {
+    const section = buildHealthRecordsSection(
+      ctx.healthRecords,
+      "IMPORTANT: The tip must not recommend anything that could be unsafe given the patient's medications or vitals. For instance, avoid intense exercise tips if BP readings are elevated; avoid dietary tips that conflict with known medications."
+    )
+    if (section) sections.push(section)
   }
 
   // ── Wellness averages ────────────────────────────────────────────────────

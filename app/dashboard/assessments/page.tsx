@@ -209,7 +209,7 @@ export default function AssessmentsPage() {
 
                 {/* Actions */}
                 <div className="flex gap-2 ml-4">
-                  <Link href={`/dashboard/assessment/${assessment.id}`}>
+                  <Link href={`/dashboard/assessments/${assessment.id}`}>
                     <Button
                       size="icon"
                       className="bg-blue-100 hover:bg-blue-200 text-blue-700 rounded-lg"

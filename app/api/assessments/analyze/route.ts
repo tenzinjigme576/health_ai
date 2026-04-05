@@ -1,9 +1,9 @@
-import { GoogleGenAI } from "@google/genai"
+import OpenAI from "openai"
 import { getSupabaseAdmin } from "@/lib/supabase"
 import { buildAssessmentPrompt } from "@/lib/prompts"
 import { format, subDays } from "date-fns"
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
 
 function avgOf(arr: any[], key: string): number | null {
   const vals = arr.map((m) => m[key]).filter((v) => v != null) as number[]
@@ -37,12 +37,13 @@ export async function POST(request: Request) {
     const thirtyDaysAgo = format(subDays(new Date(), 30), "yyyy-MM-dd")
 
     // Fetch all patient context in parallel
-    const [profileRes, lifestyleRes, metricsRes, goalsRes, historyRes] = await Promise.all([
+    const [profileRes, lifestyleRes, metricsRes, goalsRes, historyRes, recordsRes] = await Promise.all([
       userId ? db.from("users").select("date_of_birth, gender").eq("id", userId).maybeSingle()             : Promise.resolve({ data: null }),
       userId ? db.from("lifestyle_factors").select("smoking, alcohol, activities").eq("user_id", userId).maybeSingle() : Promise.resolve({ data: null }),
       userId ? db.from("wellness_metrics").select("sleep_hours, exercise_minutes, water_intake_cups, stress_level").eq("user_id", userId).gte("metric_date", thirtyDaysAgo) : Promise.resolve({ data: [] }),
       userId ? db.from("wellness_goals").select("metric, target").eq("user_id", userId)                    : Promise.resolve({ data: [] }),
       userId ? db.from("health_assessments").select("created_at, symptoms, severity, ai_analysis").eq("user_id", userId).neq("id", assessmentId).eq("status", "completed").order("created_at", { ascending: false }).limit(3) : Promise.resolve({ data: [] }),
+      userId ? db.from("health_records").select("category, data, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(20) : Promise.resolve({ data: [] }),
     ])
 
     const profile   = profileRes.data
@@ -50,6 +51,31 @@ export async function POST(request: Request) {
     const metrics   = metricsRes.data  || []
     const goals     = goalsRes.data    || []
     const history   = historyRes.data  || []
+    const records   = recordsRes.data  || []
+
+    // Build health records context
+    const medications = records.filter((r) => r.category === "medication").map((r) => ({
+      name:      r.data.medicationName ?? "",
+      dosage:    r.data.dosage,
+      frequency: r.data.frequency,
+      reason:    r.data.reason,
+    })).filter((m) => m.name)
+    const vitals = records.filter((r) => r.category === "vital").slice(0, 3).map((r) => ({
+      date:          format(new Date(r.created_at), "MMM d, yyyy"),
+      bloodPressure: r.data.bloodPressure,
+      heartRate:     r.data.heartRate,
+      weight:        r.data.weight,
+      temperature:   r.data.temperature,
+    }))
+    const labResults = records.filter((r) => r.category === "lab").slice(0, 3).map((r) => ({
+      date:     format(new Date(r.created_at), "MMM d, yyyy"),
+      testName: r.data.testName ?? "",
+      value:    String(r.data.testValue ?? ""),
+      unit:     r.data.testUnit,
+    })).filter((l) => l.testName)
+    const healthRecords = (medications.length || vitals.length || labResults.length)
+      ? { medications: medications.length ? medications : undefined, vitals: vitals.length ? vitals : undefined, labResults: labResults.length ? labResults : undefined }
+      : undefined
 
     // Compute averages
     const avgSleep    = avgOf(metrics, "sleep_hours")
@@ -87,19 +113,23 @@ export async function POST(request: Request) {
         age:    profile?.date_of_birth ? ageLabel(profile.date_of_birth) : undefined,
         gender: profile?.gender && profile.gender !== "prefer_not_to_say" ? profile.gender : undefined,
       },
-      lifestyle: lifestyle ?? undefined,
+      lifestyle:        lifestyle      ?? undefined,
+      healthRecords:    healthRecords,
       wellnessAverages: metrics.length ? { sleep_hours: avgSleep, exercise_minutes: avgExercise, water_intake_cups: avgWater, stress_level: avgStress } : undefined,
-      goals:          goalsWithProgress.length ? goalsWithProgress : undefined,
-      recentHistory:  recentHistory.length     ? recentHistory     : undefined,
+      goals:            goalsWithProgress.length ? goalsWithProgress : undefined,
+      recentHistory:    recentHistory.length     ? recentHistory     : undefined,
     })
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      config: { responseMimeType: "application/json" },
+    console.log("[AI Input - Assessment]\n", prompt)
+
+    const response = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages: [{ role: "user", content: prompt }],
+      response_format: { type: "json_object" },
     })
 
-    const analysisText = response.text ?? ""
+    const analysisText = response.choices[0].message.content ?? ""
+    console.log("[AI Output - Assessment]\n", analysisText)
 
     const { error: updateError } = await db
       .from("health_assessments")
@@ -119,8 +149,9 @@ export async function POST(request: Request) {
     const isQuota =
       message.includes("429") ||
       message.toLowerCase().includes("quota") ||
-      message.toLowerCase().includes("resource_exhausted") ||
-      message.toLowerCase().includes("rate limit")
+      message.toLowerCase().includes("rate_limit") ||
+      message.toLowerCase().includes("rate limit") ||
+      (error instanceof OpenAI.APIError && error.status === 429)
 
     if (isQuota) {
       return Response.json(
